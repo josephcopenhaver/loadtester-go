@@ -1272,6 +1272,43 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -1284,8 +1321,21 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -1370,8 +1420,14 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 				slog.String("flush_retries_timeout", lt.flushRetriesTimeout.String()),
 			)
 
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), lt.flushRetriesTimeout)
-			defer cancel()
+			var shutdownCtx context.Context
+			{
+				v, cancel := context.WithTimeoutCause(ctx, lt.flushRetriesTimeout, ErrRetriesFailedToFlush)
+				defer cancel()
+
+				shutdownCtx = v
+			}
+			shutdownCtxDone := shutdownCtx.Done()
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -1379,30 +1435,50 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 
 			for {
 
-				if err := shutdownCtx.Err(); err != nil {
-					lt.logger.LogAttrs(ctx, slog.LevelError,
-						"failed to flush all retries",
+				if err := context.Cause(shutdownCtx); err != nil {
+					if err == ErrRetriesFailedToFlush {
+						lt.logger.LogAttrs(ctx, slog.LevelError,
+							"failed to flush all retries",
+							slog.Int("preflush_num_tasks", preflushNumTasks),
+							slog.Int("num_tasks", numTasks),
+							slog.Any("error", context.DeadlineExceeded),
+						)
+
+						return err
+					}
+
+					lt.logger.LogAttrs(ctx, slog.LevelWarn,
+						"user stopped loadtest while attempting to flush retries",
 						slog.Int("preflush_num_tasks", preflushNumTasks),
 						slog.Int("num_tasks", numTasks),
-						slog.Any("error", err),
 					)
 
-					return ErrRetriesFailedToFlush
+					return nil
 				}
 
 				lt.resultWaitGroup.Wait()
 
 				for {
 
-					if err := shutdownCtx.Err(); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
+					if err := context.Cause(shutdownCtx); err != nil {
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("preflush_num_tasks", preflushNumTasks),
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
 						)
 
-						return ErrRetriesFailedToFlush
+						return nil
 					}
 
 					if numTasks >= maxTasks {
@@ -1454,15 +1530,28 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 					//
 					// in the shutdown retry flow we always want to acquire before reading retries
 					// to avoid a deadlock edge case of the retry queue being full, all workers tasks failed and need to be retried
-					if err := lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
-							slog.Int("preflush_num_tasks", preflushNumTasks),
+					if lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)) != nil {
+						err := context.Cause(shutdownCtx)
+
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+								slog.String("when", "waiting for semaphore acquisition"),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
-							slog.String("reason", "shutdown timeout likely reached while waiting for semaphore acquisition"),
+							slog.String("when", "waiting for semaphore acquisition"),
 						)
-						return ErrRetriesFailedToFlush
+
+						return nil
 					}
 
 					// read up to numNewTasks from retry slice
@@ -1520,7 +1609,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 					realNow := time.Now()
 					delay = nextIntervalID.Sub(realNow)
 					if delay > 0 {
-						time.Sleep(delay)
+						ctxSleep(shutdownCtxDone, delay)
 						intervalID = nextIntervalID
 
 						if taskBufSize < numNewTasks {
@@ -1993,7 +2082,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -2056,6 +2145,43 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -2068,8 +2194,21 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -2154,38 +2293,64 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 				slog.String("flush_retries_timeout", lt.flushRetriesTimeout.String()),
 			)
 
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), lt.flushRetriesTimeout)
-			defer cancel()
+			var shutdownCtx context.Context
+			{
+				v, cancel := context.WithTimeoutCause(ctx, lt.flushRetriesTimeout, ErrRetriesFailedToFlush)
+				defer cancel()
+
+				shutdownCtx = v
+			}
+			shutdownCtxDone := shutdownCtx.Done()
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
 
 			for {
 
-				if err := shutdownCtx.Err(); err != nil {
-					lt.logger.LogAttrs(ctx, slog.LevelError,
-						"failed to flush all retries",
+				if err := context.Cause(shutdownCtx); err != nil {
+					if err == ErrRetriesFailedToFlush {
+						lt.logger.LogAttrs(ctx, slog.LevelError,
+							"failed to flush all retries",
+							slog.Int("preflush_num_tasks", preflushNumTasks),
+							slog.Int("num_tasks", numTasks),
+							slog.Any("error", context.DeadlineExceeded),
+						)
+
+						return err
+					}
+
+					lt.logger.LogAttrs(ctx, slog.LevelWarn,
+						"user stopped loadtest while attempting to flush retries",
 						slog.Int("preflush_num_tasks", preflushNumTasks),
 						slog.Int("num_tasks", numTasks),
-						slog.Any("error", err),
 					)
 
-					return ErrRetriesFailedToFlush
+					return nil
 				}
 
 				lt.resultWaitGroup.Wait()
 
 				for {
 
-					if err := shutdownCtx.Err(); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
+					if err := context.Cause(shutdownCtx); err != nil {
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("preflush_num_tasks", preflushNumTasks),
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
 						)
 
-						return ErrRetriesFailedToFlush
+						return nil
 					}
 
 					if numTasks >= maxTasks {
@@ -2237,15 +2402,28 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 					//
 					// in the shutdown retry flow we always want to acquire before reading retries
 					// to avoid a deadlock edge case of the retry queue being full, all workers tasks failed and need to be retried
-					if err := lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
-							slog.Int("preflush_num_tasks", preflushNumTasks),
+					if lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)) != nil {
+						err := context.Cause(shutdownCtx)
+
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+								slog.String("when", "waiting for semaphore acquisition"),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
-							slog.String("reason", "shutdown timeout likely reached while waiting for semaphore acquisition"),
+							slog.String("when", "waiting for semaphore acquisition"),
 						)
-						return ErrRetriesFailedToFlush
+
+						return nil
 					}
 
 					// read up to numNewTasks from retry slice
@@ -2295,7 +2473,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 					realNow := time.Now()
 					delay = nextIntervalID.Sub(realNow)
 					if delay > 0 {
-						time.Sleep(delay)
+						ctxSleep(shutdownCtxDone, delay)
 						intervalID = nextIntervalID
 
 						if taskBufSize < numNewTasks {
@@ -2736,7 +2914,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -2821,6 +2999,43 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -2833,8 +3048,21 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -2919,8 +3147,14 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 				slog.String("flush_retries_timeout", lt.flushRetriesTimeout.String()),
 			)
 
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), lt.flushRetriesTimeout)
-			defer cancel()
+			var shutdownCtx context.Context
+			{
+				v, cancel := context.WithTimeoutCause(ctx, lt.flushRetriesTimeout, ErrRetriesFailedToFlush)
+				defer cancel()
+
+				shutdownCtx = v
+			}
+			shutdownCtxDone := shutdownCtx.Done()
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -2928,30 +3162,50 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 
 			for {
 
-				if err := shutdownCtx.Err(); err != nil {
-					lt.logger.LogAttrs(ctx, slog.LevelError,
-						"failed to flush all retries",
+				if err := context.Cause(shutdownCtx); err != nil {
+					if err == ErrRetriesFailedToFlush {
+						lt.logger.LogAttrs(ctx, slog.LevelError,
+							"failed to flush all retries",
+							slog.Int("preflush_num_tasks", preflushNumTasks),
+							slog.Int("num_tasks", numTasks),
+							slog.Any("error", context.DeadlineExceeded),
+						)
+
+						return err
+					}
+
+					lt.logger.LogAttrs(ctx, slog.LevelWarn,
+						"user stopped loadtest while attempting to flush retries",
 						slog.Int("preflush_num_tasks", preflushNumTasks),
 						slog.Int("num_tasks", numTasks),
-						slog.Any("error", err),
 					)
 
-					return ErrRetriesFailedToFlush
+					return nil
 				}
 
 				lt.resultWaitGroup.Wait()
 
 				for {
 
-					if err := shutdownCtx.Err(); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
+					if err := context.Cause(shutdownCtx); err != nil {
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("preflush_num_tasks", preflushNumTasks),
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
 						)
 
-						return ErrRetriesFailedToFlush
+						return nil
 					}
 
 					select {
@@ -2970,15 +3224,28 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 					//
 					// in the shutdown retry flow we always want to acquire before reading retries
 					// to avoid a deadlock edge case of the retry queue being full, all workers tasks failed and need to be retried
-					if err := lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
-							slog.Int("preflush_num_tasks", preflushNumTasks),
+					if lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)) != nil {
+						err := context.Cause(shutdownCtx)
+
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+								slog.String("when", "waiting for semaphore acquisition"),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
-							slog.String("reason", "shutdown timeout likely reached while waiting for semaphore acquisition"),
+							slog.String("when", "waiting for semaphore acquisition"),
 						)
-						return ErrRetriesFailedToFlush
+
+						return nil
 					}
 
 					// read up to numNewTasks from retry slice
@@ -3036,7 +3303,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 					realNow := time.Now()
 					delay = nextIntervalID.Sub(realNow)
 					if delay > 0 {
-						time.Sleep(delay)
+						ctxSleep(shutdownCtxDone, delay)
 						intervalID = nextIntervalID
 
 						if taskBufSize < numNewTasks {
@@ -3497,7 +3764,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -3558,6 +3825,43 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -3570,8 +3874,21 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -3656,38 +3973,64 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 				slog.String("flush_retries_timeout", lt.flushRetriesTimeout.String()),
 			)
 
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), lt.flushRetriesTimeout)
-			defer cancel()
+			var shutdownCtx context.Context
+			{
+				v, cancel := context.WithTimeoutCause(ctx, lt.flushRetriesTimeout, ErrRetriesFailedToFlush)
+				defer cancel()
+
+				shutdownCtx = v
+			}
+			shutdownCtxDone := shutdownCtx.Done()
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
 
 			for {
 
-				if err := shutdownCtx.Err(); err != nil {
-					lt.logger.LogAttrs(ctx, slog.LevelError,
-						"failed to flush all retries",
+				if err := context.Cause(shutdownCtx); err != nil {
+					if err == ErrRetriesFailedToFlush {
+						lt.logger.LogAttrs(ctx, slog.LevelError,
+							"failed to flush all retries",
+							slog.Int("preflush_num_tasks", preflushNumTasks),
+							slog.Int("num_tasks", numTasks),
+							slog.Any("error", context.DeadlineExceeded),
+						)
+
+						return err
+					}
+
+					lt.logger.LogAttrs(ctx, slog.LevelWarn,
+						"user stopped loadtest while attempting to flush retries",
 						slog.Int("preflush_num_tasks", preflushNumTasks),
 						slog.Int("num_tasks", numTasks),
-						slog.Any("error", err),
 					)
 
-					return ErrRetriesFailedToFlush
+					return nil
 				}
 
 				lt.resultWaitGroup.Wait()
 
 				for {
 
-					if err := shutdownCtx.Err(); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
+					if err := context.Cause(shutdownCtx); err != nil {
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("preflush_num_tasks", preflushNumTasks),
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
 						)
 
-						return ErrRetriesFailedToFlush
+						return nil
 					}
 
 					select {
@@ -3706,15 +4049,28 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 					//
 					// in the shutdown retry flow we always want to acquire before reading retries
 					// to avoid a deadlock edge case of the retry queue being full, all workers tasks failed and need to be retried
-					if err := lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)); err != nil {
-						lt.logger.LogAttrs(ctx, slog.LevelError,
-							"failed to flush all retries",
-							slog.Int("preflush_num_tasks", preflushNumTasks),
+					if lt.intervalTasksSema.Acquire(shutdownCtx, int64(numNewTasks)) != nil {
+						err := context.Cause(shutdownCtx)
+
+						if err == ErrRetriesFailedToFlush {
+							lt.logger.LogAttrs(ctx, slog.LevelError,
+								"failed to flush all retries",
+								slog.Int("preflush_num_tasks", preflushNumTasks),
+								slog.Int("num_tasks", numTasks),
+								slog.Any("error", context.DeadlineExceeded),
+								slog.String("when", "waiting for semaphore acquisition"),
+							)
+
+							return err
+						}
+
+						lt.logger.LogAttrs(ctx, slog.LevelWarn,
+							"user stopped loadtest while attempting to flush retries",
 							slog.Int("num_tasks", numTasks),
-							slog.Any("error", err),
-							slog.String("reason", "shutdown timeout likely reached while waiting for semaphore acquisition"),
+							slog.String("when", "waiting for semaphore acquisition"),
 						)
-						return ErrRetriesFailedToFlush
+
+						return nil
 					}
 
 					// read up to numNewTasks from retry slice
@@ -3764,7 +4120,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 					realNow := time.Now()
 					delay = nextIntervalID.Sub(realNow)
 					if delay > 0 {
-						time.Sleep(delay)
+						ctxSleep(shutdownCtxDone, delay)
 						intervalID = nextIntervalID
 
 						if taskBufSize < numNewTasks {
@@ -4193,7 +4549,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -4280,6 +4636,43 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -4292,8 +4685,21 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -4708,7 +5114,7 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -4771,6 +5177,43 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -4783,8 +5226,21 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -5178,7 +5634,7 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -5263,6 +5719,43 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -5275,8 +5768,21 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -5679,7 +6185,7 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
@@ -5740,6 +6246,43 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 
 	taskBuf := make([]Doer, 0, lt.maxIntervalTasks)
 
+	// ctxSleep replaces time.Sleep in the scheduler so cancellation latency is
+	// not bounded by Interval (or the inter-task stagger delay). It returns false
+	// if ctx finished first and must not be called concurrently.
+	//
+	// Relies on Go1.23+ timer semantics and is invalid in any earlier form of Go.
+	var ctxSleep func(<-chan struct{}, time.Duration) bool
+	{
+		tm := time.NewTimer(time.Duration(math.MaxInt64))
+		tmDone := tm.C
+		tm.Stop()
+		defer tm.Stop()
+
+		ctxSleep = func(ctxDone <-chan struct{}, d time.Duration) bool {
+			select {
+			case <-ctxDone:
+			default:
+				tm.Reset(d)
+
+				select {
+				case <-tmDone:
+					return true
+				case <-ctxDone:
+				}
+			}
+
+			tm.Stop()
+
+			// No drain needed after Stop: every call following a false return sees an
+			// already-closed done channel and returns before reading tmDone.
+			//
+			// Even if GODEBUG=asynctimerchan=1 is set, there is no chance of a rogue
+			// tick getting processed due to the above.
+
+			return false
+		}
+	}
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -5752,8 +6295,21 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 		staggerStrategy := func() {
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
-			for _, task := range taskBuf[1:] {
-				time.Sleep(interTaskInterval)
+			for i, task := range taskBuf[1:] {
+				if !ctxSleep(ctxDone, interTaskInterval) {
+					// ctx finished mid-stagger: enqueue the remainder now. These tasks
+					// are already counted in resultWaitGroup and hold semaphore slots,
+					// so queueing them keeps that accounting balanced; workers will see
+					// the canceled ctx.
+					now := time.Now()
+
+					for _, task := range taskBuf[1+i:] {
+						lt.taskChan <- taskWithMeta{task, now, meta}
+					}
+
+					return
+				}
+
 				lt.taskChan <- taskWithMeta{task, time.Now(), meta}
 			}
 		}
@@ -6135,7 +6691,7 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 		realNow := time.Now()
 		delay = nextIntervalID.Sub(realNow)
 		if delay > 0 {
-			time.Sleep(delay)
+			ctxSleep(ctxDone, delay)
 			intervalID = nextIntervalID
 			continue
 		}
