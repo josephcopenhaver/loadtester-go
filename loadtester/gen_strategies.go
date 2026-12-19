@@ -1562,6 +1562,16 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 			*shutdownErrResp = err
 		}
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -2316,6 +2326,16 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 			*shutdownErrResp = err
 		}
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -3058,6 +3078,16 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 			*shutdownErrResp = err
 		}
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -3765,6 +3795,16 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 			*shutdownErrResp = err
 		}
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -4274,6 +4314,16 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 	// flushing as much as possible
 	defer func() {
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -4754,6 +4804,16 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 	// stopping routine runs on return
 	// flushing as much as possible
 	defer func() {
+
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
 
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
@@ -5237,6 +5297,16 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 	// flushing as much as possible
 	defer func() {
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
@@ -5703,6 +5773,16 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 	// stopping routine runs on return
 	// flushing as much as possible
 	defer func() {
+
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
 
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",

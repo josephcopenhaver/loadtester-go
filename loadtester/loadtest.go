@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -466,6 +467,31 @@ func (lt *Loadtest) Run(ctx context.Context) (err_result error) {
 	}()
 
 	return lt.run(ctx, &shutdownErr)
+}
+
+// abandonWork drops all queued tasks without running them and settles their resultWaitGroup counts.
+func (lt *Loadtest) abandonWork(ctx context.Context) {
+	var numAbandoned int
+	for {
+		select {
+		case <-lt.taskChan:
+			numAbandoned++
+			continue
+		default:
+		}
+		break
+	}
+
+	if numAbandoned == 0 {
+		return
+	}
+
+	lt.resultWaitGroup.Add(-numAbandoned)
+
+	lt.logger.LogAttrs(ctx, slog.LevelWarn,
+		"abandoned queued tasks: all workers paused at shutdown",
+		slog.Int("num_abandoned", numAbandoned),
+	)
 }
 
 type latencyLists struct {

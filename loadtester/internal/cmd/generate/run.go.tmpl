@@ -379,6 +379,16 @@ func (lt *Loadtest) run_retries{{if .RetriesEnabled}}Enabled{{else}}Disabled{{en
 		}
 		{{- end}}
 
+		// When every worker is paused nothing will ever consume taskChan, so the
+		// queued tasks (already counted in resultWaitGroup) would block the Wait
+		// below forever. Abandon them instead of running them. This state is only
+		// reachable via ctx cancellation, and this goroutine is the sole producer,
+		// so the queue cannot refill. Their semaphore slots are intentionally not
+		// released: nothing acquires again during shutdown.
+		if numWorkers == 0 {
+			lt.abandonWork(ctx)
+		}
+
 		lt.logger.LogAttrs(ctx, slog.LevelDebug,
 			"waiting for running tasks to stop",
 		)
