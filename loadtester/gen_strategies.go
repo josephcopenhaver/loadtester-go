@@ -1309,6 +1309,11 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -1322,11 +1327,12 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -1428,6 +1434,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsEnabled(ctx context
 				shutdownCtx = v
 			}
 			shutdownCtxDone := shutdownCtx.Done()
+			staggerCtxDone = shutdownCtxDone
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -2182,6 +2189,11 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -2195,11 +2207,12 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -2301,6 +2314,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksGTZero_metricsDisabled(ctx contex
 				shutdownCtx = v
 			}
 			shutdownCtxDone := shutdownCtx.Done()
+			staggerCtxDone = shutdownCtxDone
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -3036,6 +3050,11 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -3049,11 +3068,12 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -3155,6 +3175,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsEnabled(ctx cont
 				shutdownCtx = v
 			}
 			shutdownCtxDone := shutdownCtx.Done()
+			staggerCtxDone = shutdownCtxDone
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -3862,6 +3883,11 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -3875,11 +3901,12 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -3981,6 +4008,7 @@ func (lt *Loadtest) run_retriesEnabled_maxTasksNotGTZero_metricsDisabled(ctx con
 				shutdownCtx = v
 			}
 			shutdownCtxDone := shutdownCtx.Done()
+			staggerCtxDone = shutdownCtxDone
 
 			intervalID = time.Now()
 			taskBuf = taskBuf[:0]
@@ -4673,6 +4701,11 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -4686,11 +4719,12 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsEnabled(ctx contex
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -5214,6 +5248,11 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -5227,11 +5266,12 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksGTZero_metricsDisabled(ctx conte
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -5756,6 +5796,11 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -5769,11 +5814,12 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsEnabled(ctx con
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
@@ -6283,6 +6329,11 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 		}
 	}
 
+	// staggerCtxDone is what staggered sends sleep on. It starts as ctxDone; the
+	// retry flush switches it to shutdownCtxDone so the flush timeout also
+	// interrupts a stagger. Only the scheduler goroutine reads or writes it.
+	staggerCtxDone := ctxDone
+
 	var enqueueTasks func()
 	var updateEnqueueTasksStrategy func()
 	{
@@ -6296,11 +6347,12 @@ func (lt *Loadtest) run_retriesDisabled_maxTasksNotGTZero_metricsDisabled(ctx co
 			lt.taskChan <- taskWithMeta{taskBuf[0], intervalID, meta}
 
 			for i, task := range taskBuf[1:] {
-				if !ctxSleep(ctxDone, interTaskInterval) {
-					// ctx finished mid-stagger: enqueue the remainder now. These tasks
-					// are already counted in resultWaitGroup and hold semaphore slots,
-					// so queueing them keeps that accounting balanced; workers will see
-					// the canceled ctx.
+				if !ctxSleep(staggerCtxDone, interTaskInterval) {
+					// ctx or the retry flush timeout finished mid-stagger: enqueue the
+					// remainder now. These tasks are already counted in resultWaitGroup
+					// and hold semaphore slots, so queueing them keeps that accounting
+					// balanced. On a flush timeout ctx is still live, so they run like
+					// any other task already queued at that point.
 					now := time.Now()
 
 					for _, task := range taskBuf[1+i:] {
